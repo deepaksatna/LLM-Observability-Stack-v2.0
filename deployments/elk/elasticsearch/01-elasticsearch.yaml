@@ -1,0 +1,304 @@
+# Elasticsearch for LLM Observability Stack v2.0
+# Provides log storage and search capabilities
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: elasticsearch-config
+  namespace: llm-observability
+  labels:
+    app: elasticsearch
+    component: elk-stack
+    version: v2.0
+data:
+  elasticsearch.yml: |
+    cluster.name: llm-observability-cluster
+    network.host: 0.0.0.0
+    discovery.type: single-node
+
+    # Security settings (basic for development)
+    xpack.security.enabled: false
+    xpack.security.enrollment.enabled: false
+
+    # Index lifecycle management
+    xpack.ilm.enabled: true
+
+    # Performance tuning
+    indices.memory.index_buffer_size: 20%
+    thread_pool.write.queue_size: 1000
+
+    # Path settings
+    path.data: /usr/share/elasticsearch/data
+    path.logs: /usr/share/elasticsearch/logs
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: elasticsearch-data
+  namespace: llm-observability
+  labels:
+    app: elasticsearch
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Gi
+  storageClassName: oci-bv  # OCI Block Volume, adjust for your cloud provider
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: elasticsearch
+  namespace: llm-observability
+  labels:
+    app: elasticsearch
+    component: elk-stack
+spec:
+  serviceName: elasticsearch
+  replicas: 1
+  selector:
+    matchLabels:
+      app: elasticsearch
+  template:
+    metadata:
+      labels:
+        app: elasticsearch
+        component: elk-stack
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9114"
+    spec:
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: fix-permissions
+          image: busybox:1.36
+          command: ["sh", "-c", "chown -R 1000:1000 /usr/share/elasticsearch/data"]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/elasticsearch/data
+        - name: increase-vm-max-map
+          image: busybox:1.36
+          command: ["sysctl", "-w", "vm.max_map_count=262144"]
+          securityContext:
+            privileged: true
+        - name: increase-fd-ulimit
+          image: busybox:1.36
+          command: ["sh", "-c", "ulimit -n 65535"]
+          securityContext:
+            privileged: true
+      containers:
+        - name: elasticsearch
+          image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
+          ports:
+            - containerPort: 9200
+              name: http
+            - containerPort: 9300
+              name: transport
+          env:
+            - name: ES_JAVA_OPTS
+              value: "-Xms2g -Xmx2g"
+            - name: discovery.type
+              value: single-node
+            - name: xpack.security.enabled
+              value: "false"
+            - name: cluster.name
+              value: llm-observability-cluster
+          resources:
+            requests:
+              cpu: "1"
+              memory: "4Gi"
+            limits:
+              cpu: "2"
+              memory: "6Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/elasticsearch/data
+            - name: config
+              mountPath: /usr/share/elasticsearch/config/elasticsearch.yml
+              subPath: elasticsearch.yml
+          readinessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: 9200
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: 9200
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+        # Elasticsearch Exporter for Prometheus
+        - name: elasticsearch-exporter
+          image: quay.io/prometheuscommunity/elasticsearch-exporter:v1.7.0
+          args:
+            - '--es.uri=http://localhost:9200'
+            - '--es.all'
+            - '--es.indices'
+          ports:
+            - containerPort: 9114
+              name: metrics
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "100m"
+              memory: "128Mi"
+      volumes:
+        - name: config
+          configMap:
+            name: elasticsearch-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: oci-bv
+        resources:
+          requests:
+            storage: 100Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+  namespace: llm-observability
+  labels:
+    app: elasticsearch
+    component: elk-stack
+spec:
+  type: ClusterIP
+  ports:
+    - port: 9200
+      targetPort: 9200
+      name: http
+    - port: 9300
+      targetPort: 9300
+      name: transport
+    - port: 9114
+      targetPort: 9114
+      name: metrics
+  selector:
+    app: elasticsearch
+---
+# Index Lifecycle Policy for LLM logs
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: elasticsearch-ilm-setup
+  namespace: llm-observability
+  labels:
+    app: elasticsearch
+    component: elk-stack
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-for-elasticsearch
+          image: curlimages/curl:8.5.0
+          command:
+            - sh
+            - -c
+            - |
+              until curl -s http://elasticsearch:9200/_cluster/health | grep -q '"status":"green"\|"status":"yellow"'; do
+                echo "Waiting for Elasticsearch..."
+                sleep 5
+              done
+              echo "Elasticsearch is ready"
+      containers:
+        - name: setup-ilm
+          image: curlimages/curl:8.5.0
+          command:
+            - sh
+            - -c
+            - |
+              # Create ILM policy for LLM logs
+              curl -X PUT "http://elasticsearch:9200/_ilm/policy/llm-logs-policy" \
+                -H 'Content-Type: application/json' \
+                -d '{
+                  "policy": {
+                    "phases": {
+                      "hot": {
+                        "min_age": "0ms",
+                        "actions": {
+                          "rollover": {
+                            "max_age": "1d",
+                            "max_size": "10gb"
+                          },
+                          "set_priority": {
+                            "priority": 100
+                          }
+                        }
+                      },
+                      "warm": {
+                        "min_age": "7d",
+                        "actions": {
+                          "set_priority": {
+                            "priority": 50
+                          },
+                          "shrink": {
+                            "number_of_shards": 1
+                          }
+                        }
+                      },
+                      "cold": {
+                        "min_age": "30d",
+                        "actions": {
+                          "set_priority": {
+                            "priority": 0
+                          }
+                        }
+                      },
+                      "delete": {
+                        "min_age": "90d",
+                        "actions": {
+                          "delete": {}
+                        }
+                      }
+                    }
+                  }
+                }'
+
+              # Create index template for LLM logs
+              curl -X PUT "http://elasticsearch:9200/_index_template/llm-logs-template" \
+                -H 'Content-Type: application/json' \
+                -d '{
+                  "index_patterns": ["llm-logs-*"],
+                  "template": {
+                    "settings": {
+                      "number_of_shards": 2,
+                      "number_of_replicas": 0,
+                      "index.lifecycle.name": "llm-logs-policy",
+                      "index.lifecycle.rollover_alias": "llm-logs"
+                    },
+                    "mappings": {
+                      "properties": {
+                        "@timestamp": { "type": "date" },
+                        "request_id": { "type": "keyword" },
+                        "model": { "type": "keyword" },
+                        "server": { "type": "keyword" },
+                        "prompt_tokens": { "type": "integer" },
+                        "generated_tokens": { "type": "integer" },
+                        "latency_ms": { "type": "float" },
+                        "latency_bucket": { "type": "keyword" },
+                        "status": { "type": "keyword" },
+                        "quality_score": { "type": "float" },
+                        "error_type": { "type": "keyword" },
+                        "gpu_uuid": { "type": "keyword" },
+                        "node": { "type": "keyword" },
+                        "namespace": { "type": "keyword" },
+                        "pod": { "type": "keyword" }
+                      }
+                    }
+                  }
+                }'
+
+              echo "ILM policy and index template created successfully"

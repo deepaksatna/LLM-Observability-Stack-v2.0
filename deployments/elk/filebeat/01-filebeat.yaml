@@ -1,0 +1,353 @@
+# Filebeat for LLM Observability Stack v2.0
+# DaemonSet to collect logs from all nodes
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: filebeat-config
+  namespace: llm-observability
+  labels:
+    app: filebeat
+    component: elk-stack
+data:
+  filebeat.yml: |
+    # Filebeat configuration for LLM Observability
+    filebeat.inputs:
+
+    # LLM Inference Server Logs (vLLM, TGI, NIM)
+    - type: container
+      id: llm-inference-logs
+      paths:
+        - /var/log/containers/*vllm*.log
+        - /var/log/containers/*tgi*.log
+        - /var/log/containers/*nim*.log
+        - /var/log/containers/*inference*.log
+      processors:
+        - add_kubernetes_metadata:
+            host: ${NODE_NAME}
+            matchers:
+              - logs_path:
+                  logs_path: "/var/log/containers/"
+        - decode_json_fields:
+            fields: ["message"]
+            target: "json"
+            overwrite_keys: true
+            add_error_key: true
+      fields:
+        log_type: llm-inference
+      fields_under_root: true
+      tags: ["llm-logs"]
+
+    # DCGM Exporter / GPU Logs
+    - type: container
+      id: gpu-logs
+      paths:
+        - /var/log/containers/*dcgm*.log
+        - /var/log/containers/*nvidia*.log
+        - /var/log/containers/*gpu*.log
+      processors:
+        - add_kubernetes_metadata:
+            host: ${NODE_NAME}
+            matchers:
+              - logs_path:
+                  logs_path: "/var/log/containers/"
+      fields:
+        log_type: gpu
+      fields_under_root: true
+      tags: ["gpu-events"]
+
+    # Training Workload Logs
+    - type: container
+      id: training-logs
+      paths:
+        - /var/log/containers/*training*.log
+        - /var/log/containers/*pytorch*.log
+        - /var/log/containers/*deepspeed*.log
+      processors:
+        - add_kubernetes_metadata:
+            host: ${NODE_NAME}
+            matchers:
+              - logs_path:
+                  logs_path: "/var/log/containers/"
+        - decode_json_fields:
+            fields: ["message"]
+            target: "json"
+            overwrite_keys: true
+            add_error_key: true
+      fields:
+        log_type: training
+      fields_under_root: true
+      tags: ["llm-logs"]
+
+    # Kubernetes System Logs
+    - type: container
+      id: k8s-system-logs
+      paths:
+        - /var/log/containers/*kube-apiserver*.log
+        - /var/log/containers/*kube-scheduler*.log
+        - /var/log/containers/*kube-controller*.log
+      processors:
+        - add_kubernetes_metadata:
+            host: ${NODE_NAME}
+            matchers:
+              - logs_path:
+                  logs_path: "/var/log/containers/"
+      fields:
+        log_type: kubernetes
+      fields_under_root: true
+      tags: ["k8s-events"]
+
+    # Observability Stack Logs
+    - type: container
+      id: observability-logs
+      paths:
+        - /var/log/containers/*prometheus*.log
+        - /var/log/containers/*grafana*.log
+        - /var/log/containers/*alertmanager*.log
+      processors:
+        - add_kubernetes_metadata:
+            host: ${NODE_NAME}
+            matchers:
+              - logs_path:
+                  logs_path: "/var/log/containers/"
+      fields:
+        log_type: observability
+      fields_under_root: true
+
+    # Autodiscover for any pods with specific labels
+    filebeat.autodiscover:
+      providers:
+        - type: kubernetes
+          node: ${NODE_NAME}
+          hints.enabled: true
+          hints.default_config:
+            type: container
+            paths:
+              - /var/log/containers/*${data.kubernetes.container.id}.log
+          templates:
+            # Template for LLM inference pods
+            - condition:
+                or:
+                  - contains:
+                      kubernetes.labels.app: "vllm"
+                  - contains:
+                      kubernetes.labels.app: "tgi"
+                  - contains:
+                      kubernetes.labels.app: "nim"
+                  - contains:
+                      kubernetes.labels.component: "inference"
+              config:
+                - type: container
+                  paths:
+                    - /var/log/containers/*${data.kubernetes.container.id}.log
+                  tags: ["llm-logs", "inference"]
+                  processors:
+                    - decode_json_fields:
+                        fields: ["message"]
+                        target: "json"
+                        overwrite_keys: true
+            # Template for GPU-related pods
+            - condition:
+                contains:
+                  kubernetes.labels.app: "dcgm-exporter"
+              config:
+                - type: container
+                  paths:
+                    - /var/log/containers/*${data.kubernetes.container.id}.log
+                  tags: ["gpu-events"]
+
+    # Processors applied to all events
+    processors:
+      - add_cloud_metadata: ~
+      - add_host_metadata: ~
+      - add_kubernetes_metadata:
+          host: ${NODE_NAME}
+          matchers:
+            - logs_path:
+                logs_path: "/var/log/containers/"
+
+    # Output to Logstash
+    output.logstash:
+      hosts: ["logstash:5044"]
+      loadbalance: true
+      bulk_max_size: 2048
+
+    # Alternative: Direct output to Elasticsearch (uncomment if not using Logstash)
+    # output.elasticsearch:
+    #   hosts: ["elasticsearch:9200"]
+    #   index: "filebeat-%{[agent.version]}-%{+yyyy.MM.dd}"
+
+    # Logging settings
+    logging.level: info
+    logging.to_files: true
+    logging.files:
+      path: /var/log/filebeat
+      name: filebeat
+      keepfiles: 7
+      permissions: 0640
+
+    # Monitoring (send to Elasticsearch)
+    monitoring:
+      enabled: true
+      elasticsearch:
+        hosts: ["elasticsearch:9200"]
+
+    # Setup settings
+    setup.template.enabled: true
+    setup.template.name: "filebeat"
+    setup.template.pattern: "filebeat-*"
+    setup.ilm.enabled: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: filebeat
+  namespace: llm-observability
+  labels:
+    app: filebeat
+    component: elk-stack
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: filebeat
+  labels:
+    app: filebeat
+    component: elk-stack
+rules:
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - nodes
+    verbs:
+      - get
+      - watch
+      - list
+  - apiGroups: ["apps"]
+    resources:
+      - replicasets
+    verbs:
+      - get
+      - watch
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: filebeat
+  labels:
+    app: filebeat
+    component: elk-stack
+subjects:
+  - kind: ServiceAccount
+    name: filebeat
+    namespace: llm-observability
+roleRef:
+  kind: ClusterRole
+  name: filebeat
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: filebeat
+  namespace: llm-observability
+  labels:
+    app: filebeat
+    component: elk-stack
+spec:
+  selector:
+    matchLabels:
+      app: filebeat
+  template:
+    metadata:
+      labels:
+        app: filebeat
+        component: elk-stack
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "5066"
+    spec:
+      serviceAccountName: filebeat
+      terminationGracePeriodSeconds: 30
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: filebeat
+          image: docker.elastic.co/beats/filebeat:8.12.0
+          args:
+            - "-c"
+            - "/etc/filebeat.yml"
+            - "-e"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: ELASTICSEARCH_HOST
+              value: "elasticsearch"
+            - name: ELASTICSEARCH_PORT
+              value: "9200"
+            - name: LOGSTASH_HOST
+              value: "logstash"
+            - name: LOGSTASH_PORT
+              value: "5044"
+          securityContext:
+            runAsUser: 0
+            privileged: true
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/filebeat.yml
+              subPath: filebeat.yml
+              readOnly: true
+            - name: data
+              mountPath: /usr/share/filebeat/data
+            - name: varlibdockercontainers
+              mountPath: /var/lib/docker/containers
+              readOnly: true
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: containerlog
+              mountPath: /var/log/containers
+              readOnly: true
+            - name: podlog
+              mountPath: /var/log/pods
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: filebeat-config
+            defaultMode: 0640
+        - name: data
+          hostPath:
+            path: /var/lib/filebeat-data
+            type: DirectoryOrCreate
+        - name: varlibdockercontainers
+          hostPath:
+            path: /var/lib/docker/containers
+        - name: varlog
+          hostPath:
+            path: /var/log
+        - name: containerlog
+          hostPath:
+            path: /var/log/containers
+        - name: podlog
+          hostPath:
+            path: /var/log/pods
+      tolerations:
+        - key: node-role.kubernetes.io/master
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          effect: NoSchedule
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule

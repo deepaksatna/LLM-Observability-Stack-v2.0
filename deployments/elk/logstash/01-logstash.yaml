@@ -1,0 +1,409 @@
+# Logstash for LLM Observability Stack v2.0
+# Processes and enriches LLM logs before sending to Elasticsearch
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-config
+  namespace: llm-observability
+  labels:
+    app: logstash
+    component: elk-stack
+data:
+  logstash.yml: |
+    http.host: "0.0.0.0"
+    xpack.monitoring.enabled: false
+    pipeline.workers: 2
+    pipeline.batch.size: 125
+    pipeline.batch.delay: 50
+
+  pipelines.yml: |
+    - pipeline.id: llm-logs
+      path.config: "/usr/share/logstash/pipeline/llm-pipeline.conf"
+    - pipeline.id: gpu-events
+      path.config: "/usr/share/logstash/pipeline/gpu-pipeline.conf"
+    - pipeline.id: kubernetes-events
+      path.config: "/usr/share/logstash/pipeline/k8s-pipeline.conf"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-pipelines
+  namespace: llm-observability
+  labels:
+    app: logstash
+    component: elk-stack
+data:
+  llm-pipeline.conf: |
+    # LLM Inference Logs Pipeline
+    input {
+      beats {
+        port => 5044
+        tags => ["llm-logs"]
+      }
+    }
+
+    filter {
+      # Parse vLLM JSON logs
+      if [kubernetes][container][name] =~ "vllm" or [kubernetes][labels][app] =~ "vllm" {
+        json {
+          source => "message"
+          target => "vllm"
+          skip_on_invalid_json => true
+        }
+
+        # Extract and normalize fields
+        if [vllm] {
+          mutate {
+            add_field => {
+              "server_type" => "vllm"
+              "[@metadata][index_prefix]" => "llm-logs"
+            }
+          }
+
+          # Calculate latency bucket
+          if [vllm][latency_ms] {
+            ruby {
+              code => '
+                latency = event.get("[vllm][latency_ms]").to_f
+                bucket = case latency
+                  when 0..100 then "fast"
+                  when 100..500 then "normal"
+                  when 500..1000 then "slow"
+                  else "very_slow"
+                end
+                event.set("[latency_bucket]", bucket)
+                event.set("[latency_ms]", latency)
+              '
+            }
+          }
+
+          # Extract token counts
+          if [vllm][prompt_tokens] {
+            mutate {
+              copy => { "[vllm][prompt_tokens]" => "prompt_tokens" }
+            }
+          }
+          if [vllm][generated_tokens] {
+            mutate {
+              copy => { "[vllm][generated_tokens]" => "generated_tokens" }
+            }
+          }
+        }
+      }
+
+      # Parse TGI logs
+      if [kubernetes][container][name] =~ "tgi" or [kubernetes][labels][app] =~ "tgi" {
+        json {
+          source => "message"
+          target => "tgi"
+          skip_on_invalid_json => true
+        }
+
+        if [tgi] {
+          mutate {
+            add_field => {
+              "server_type" => "tgi"
+              "[@metadata][index_prefix]" => "llm-logs"
+            }
+          }
+        }
+      }
+
+      # Parse NVIDIA NIM logs
+      if [kubernetes][container][name] =~ "nim" or [kubernetes][labels][app] =~ "nim" {
+        json {
+          source => "message"
+          target => "nim"
+          skip_on_invalid_json => true
+        }
+
+        if [nim] {
+          mutate {
+            add_field => {
+              "server_type" => "nim"
+              "[@metadata][index_prefix]" => "llm-logs"
+            }
+          }
+        }
+      }
+
+      # Calculate response quality metrics if response is available
+      if [vllm][response] or [tgi][response] or [nim][response] {
+        ruby {
+          code => '
+            response = event.get("[vllm][response]") || event.get("[tgi][response]") || event.get("[nim][response]")
+            if response
+              # Calculate basic metrics
+              event.set("[response_length]", response.length)
+              event.set("[word_count]", response.split.length)
+
+              # Simple repetition check (potential hallucination indicator)
+              words = response.downcase.split
+              unique_words = words.uniq.length
+              repetition_ratio = words.length > 0 ? unique_words.to_f / words.length : 1.0
+              event.set("[repetition_ratio]", repetition_ratio)
+
+              # Check for potential hallucination indicators
+              hallucination_phrases = ["i cannot verify", "as of my knowledge cutoff", "i dont have access", "reportedly"]
+              hallucination_risk = hallucination_phrases.any? { |phrase| response.downcase.include?(phrase) } ? 0.7 : 0.0
+              event.set("[hallucination_risk]", hallucination_risk)
+            end
+          '
+        }
+      }
+
+      # Add Kubernetes metadata
+      if [kubernetes] {
+        mutate {
+          add_field => {
+            "node" => "%{[kubernetes][node][name]}"
+            "namespace" => "%{[kubernetes][namespace]}"
+            "pod" => "%{[kubernetes][pod][name]}"
+          }
+        }
+      }
+
+      # Generate unique request ID if not present
+      if ![request_id] {
+        uuid {
+          target => "request_id"
+        }
+      }
+    }
+
+    output {
+      elasticsearch {
+        hosts => ["elasticsearch:9200"]
+        index => "llm-logs-%{+YYYY.MM.dd}"
+        manage_template => false
+      }
+
+      # Debug output (disable in production)
+      # stdout { codec => rubydebug }
+    }
+
+  gpu-pipeline.conf: |
+    # GPU Events Pipeline
+    input {
+      beats {
+        port => 5045
+        tags => ["gpu-events"]
+      }
+    }
+
+    filter {
+      # Parse DCGM exporter logs
+      if [kubernetes][labels][app] == "dcgm-exporter" {
+        grok {
+          match => {
+            "message" => [
+              "XID Error.*GPU %{DATA:gpu_uuid}.*code %{NUMBER:xid_code}",
+              "Thermal violation.*GPU %{DATA:gpu_uuid}.*temp %{NUMBER:temperature}",
+              "Power violation.*GPU %{DATA:gpu_uuid}.*power %{NUMBER:power_watts}",
+              "ECC Error.*GPU %{DATA:gpu_uuid}.*type %{DATA:ecc_type}"
+            ]
+          }
+          tag_on_failure => ["_grok_gpu_failure"]
+        }
+
+        # Categorize GPU events
+        if [xid_code] {
+          mutate {
+            add_field => { "event_type" => "xid_error" }
+            add_field => { "severity" => "critical" }
+          }
+        } else if [temperature] {
+          mutate {
+            add_field => { "event_type" => "thermal_violation" }
+          }
+          ruby {
+            code => '
+              temp = event.get("temperature").to_f
+              severity = temp > 90 ? "critical" : "warning"
+              event.set("severity", severity)
+            '
+          }
+        } else if [power_watts] {
+          mutate {
+            add_field => { "event_type" => "power_violation" }
+            add_field => { "severity" => "warning" }
+          }
+        } else if [ecc_type] {
+          mutate {
+            add_field => { "event_type" => "ecc_error" }
+            add_field => { "severity" => "critical" }
+          }
+        }
+
+        mutate {
+          add_field => { "[@metadata][index_prefix]" => "gpu-events" }
+        }
+      }
+    }
+
+    output {
+      elasticsearch {
+        hosts => ["elasticsearch:9200"]
+        index => "gpu-events-%{+YYYY.MM.dd}"
+        manage_template => false
+      }
+    }
+
+  k8s-pipeline.conf: |
+    # Kubernetes Events Pipeline
+    input {
+      beats {
+        port => 5046
+        tags => ["k8s-events"]
+      }
+    }
+
+    filter {
+      # Parse Kubernetes audit logs and events
+      if [kubernetes][labels][component] == "kube-apiserver" or [message] =~ "kubernetes" {
+        json {
+          source => "message"
+          target => "k8s_event"
+          skip_on_invalid_json => true
+        }
+      }
+
+      # Identify critical events
+      if [k8s_event][reason] {
+        if [k8s_event][reason] == "OOMKilled" {
+          mutate {
+            add_field => {
+              "event_type" => "oom_killed"
+              "severity" => "critical"
+            }
+          }
+        } else if [k8s_event][reason] == "FailedScheduling" {
+          mutate {
+            add_field => {
+              "event_type" => "scheduling_failure"
+              "severity" => "warning"
+            }
+          }
+        } else if [k8s_event][reason] == "NodeNotReady" {
+          mutate {
+            add_field => {
+              "event_type" => "node_not_ready"
+              "severity" => "critical"
+            }
+          }
+        }
+      }
+
+      mutate {
+        add_field => { "[@metadata][index_prefix]" => "k8s-events" }
+      }
+    }
+
+    output {
+      elasticsearch {
+        hosts => ["elasticsearch:9200"]
+        index => "k8s-events-%{+YYYY.MM.dd}"
+        manage_template => false
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logstash
+  namespace: llm-observability
+  labels:
+    app: logstash
+    component: elk-stack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: logstash
+  template:
+    metadata:
+      labels:
+        app: logstash
+        component: elk-stack
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9600"
+        prometheus.io/path: "/_node/stats"
+    spec:
+      containers:
+        - name: logstash
+          image: docker.elastic.co/logstash/logstash:8.12.0
+          ports:
+            - containerPort: 5044
+              name: beats-llm
+            - containerPort: 5045
+              name: beats-gpu
+            - containerPort: 5046
+              name: beats-k8s
+            - containerPort: 9600
+              name: metrics
+          env:
+            - name: LS_JAVA_OPTS
+              value: "-Xms1g -Xmx1g"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          volumeMounts:
+            - name: config
+              mountPath: /usr/share/logstash/config/logstash.yml
+              subPath: logstash.yml
+            - name: config
+              mountPath: /usr/share/logstash/config/pipelines.yml
+              subPath: pipelines.yml
+            - name: pipelines
+              mountPath: /usr/share/logstash/pipeline
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 9600
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 9600
+            initialDelaySeconds: 60
+            periodSeconds: 30
+      volumes:
+        - name: config
+          configMap:
+            name: logstash-config
+        - name: pipelines
+          configMap:
+            name: logstash-pipelines
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logstash
+  namespace: llm-observability
+  labels:
+    app: logstash
+    component: elk-stack
+spec:
+  type: ClusterIP
+  ports:
+    - port: 5044
+      targetPort: 5044
+      name: beats-llm
+    - port: 5045
+      targetPort: 5045
+      name: beats-gpu
+    - port: 5046
+      targetPort: 5046
+      name: beats-k8s
+    - port: 9600
+      targetPort: 9600
+      name: metrics
+  selector:
+    app: logstash

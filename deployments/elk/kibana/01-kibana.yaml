@@ -1,0 +1,198 @@
+# Kibana for LLM Observability Stack v2.0
+# Provides log visualization and exploration
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kibana-config
+  namespace: llm-observability
+  labels:
+    app: kibana
+    component: elk-stack
+data:
+  kibana.yml: |
+    server.name: kibana
+    server.host: "0.0.0.0"
+    server.port: 5601
+
+    # Elasticsearch connection
+    elasticsearch.hosts: ["http://elasticsearch:9200"]
+
+    # Security (disabled for development)
+    xpack.security.enabled: false
+    xpack.encryptedSavedObjects.encryptionKey: "a".repeat(32)
+
+    # Monitoring
+    monitoring.ui.enabled: true
+
+    # Logging
+    logging:
+      root:
+        level: info
+
+    # Default index pattern
+    kibana.defaultAppId: "discover"
+
+    # Telemetry
+    telemetry.enabled: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kibana
+  namespace: llm-observability
+  labels:
+    app: kibana
+    component: elk-stack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kibana
+  template:
+    metadata:
+      labels:
+        app: kibana
+        component: elk-stack
+    spec:
+      initContainers:
+        - name: wait-for-elasticsearch
+          image: curlimages/curl:8.5.0
+          command:
+            - sh
+            - -c
+            - |
+              until curl -s http://elasticsearch:9200/_cluster/health | grep -q '"status":"green"\|"status":"yellow"'; do
+                echo "Waiting for Elasticsearch..."
+                sleep 5
+              done
+              echo "Elasticsearch is ready"
+      containers:
+        - name: kibana
+          image: docker.elastic.co/kibana/kibana:8.12.0
+          ports:
+            - containerPort: 5601
+              name: http
+          env:
+            - name: ELASTICSEARCH_HOSTS
+              value: "http://elasticsearch:9200"
+            - name: SERVER_NAME
+              value: "kibana"
+            - name: XPACK_SECURITY_ENABLED
+              value: "false"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          volumeMounts:
+            - name: config
+              mountPath: /usr/share/kibana/config/kibana.yml
+              subPath: kibana.yml
+          readinessProbe:
+            httpGet:
+              path: /api/status
+              port: 5601
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/status
+              port: 5601
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+      volumes:
+        - name: config
+          configMap:
+            name: kibana-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kibana
+  namespace: llm-observability
+  labels:
+    app: kibana
+    component: elk-stack
+spec:
+  type: LoadBalancer
+  ports:
+    - port: 5601
+      targetPort: 5601
+      name: http
+  selector:
+    app: kibana
+---
+# Job to set up Kibana index patterns and saved objects
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kibana-setup
+  namespace: llm-observability
+  labels:
+    app: kibana
+    component: elk-stack
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-for-kibana
+          image: curlimages/curl:8.5.0
+          command:
+            - sh
+            - -c
+            - |
+              until curl -s http://kibana:5601/api/status | grep -q '"level":"available"'; do
+                echo "Waiting for Kibana..."
+                sleep 10
+              done
+              echo "Kibana is ready"
+      containers:
+        - name: setup-kibana
+          image: curlimages/curl:8.5.0
+          command:
+            - sh
+            - -c
+            - |
+              # Create LLM logs data view
+              curl -X POST "http://kibana:5601/api/data_views/data_view" \
+                -H 'kbn-xsrf: true' \
+                -H 'Content-Type: application/json' \
+                -d '{
+                  "data_view": {
+                    "title": "llm-logs-*",
+                    "name": "LLM Inference Logs",
+                    "timeFieldName": "@timestamp"
+                  }
+                }'
+
+              # Create GPU events data view
+              curl -X POST "http://kibana:5601/api/data_views/data_view" \
+                -H 'kbn-xsrf: true' \
+                -H 'Content-Type: application/json' \
+                -d '{
+                  "data_view": {
+                    "title": "gpu-events-*",
+                    "name": "GPU Events",
+                    "timeFieldName": "@timestamp"
+                  }
+                }'
+
+              # Create K8s events data view
+              curl -X POST "http://kibana:5601/api/data_views/data_view" \
+                -H 'kbn-xsrf: true' \
+                -H 'Content-Type: application/json' \
+                -d '{
+                  "data_view": {
+                    "title": "k8s-events-*",
+                    "name": "Kubernetes Events",
+                    "timeFieldName": "@timestamp"
+                  }
+                }'
+
+              echo "Kibana data views created successfully"
